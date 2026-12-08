@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Планировщик</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#fff;--ink:#2b2d31;--mut:#8b8e94;--line:#ececec;--y:#ffc928;--yl:#fff4cc;--wk:#fdeeee;--wkink:#d45b5b}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+header{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;align-items:center;justify-content:space-between;padding:calc(env(safe-area-inset-top,0px) + 12px) 16px 10px;border-bottom:2px solid var(--ink)}
+#title{all:unset;cursor:pointer;font-size:28px;font-weight:800;letter-spacing:-.5px}
+#title small{font-size:15px;font-weight:500;color:var(--mut);margin-left:6px}
+#title i{font-style:normal;color:var(--y);margin-left:4px}
+#now{all:unset;cursor:pointer;background:var(--y);color:var(--ink);font-weight:700;font-size:14px;padding:7px 14px;border-radius:999px}
+.day{display:grid;grid-template-columns:62px 1fr;border-bottom:1px solid var(--line);scroll-margin-top:70px}
+.day .d{padding:12px 0 8px 16px;border-right:1px solid var(--line)}
+.day .n{font-size:22px;font-weight:800;line-height:1.1}
+.day .w{font-size:13px;color:var(--mut);margin-top:2px}
+.day textarea{width:100%;min-height:62px;border:0;outline:0;resize:none;background:transparent;color:var(--ink);font:inherit;padding:12px 16px;overflow:hidden;display:block}
+.day textarea::placeholder{color:#c3c5c9}
+.day.we{background:var(--wk)}.day.we .w,.day.we .n{color:var(--wkink)}
+.day.today{box-shadow:inset 5px 0 0 var(--y)}
+.day.today .n{display:inline-block;background:var(--y);color:var(--ink);border-radius:8px;padding:0 7px}
+.day textarea:focus{background:var(--yl)}
+#ov{position:fixed;inset:0;background:rgba(43,45,49,.45);display:none;align-items:flex-end;z-index:10}
+#ov.on{display:flex}
+#sheet{background:var(--bg);width:100%;border-radius:18px 18px 0 0;padding:16px 16px calc(env(safe-area-inset-bottom,0px) + 20px)}
+#yr{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;font-weight:800;font-size:20px}
+#yr button{all:unset;cursor:pointer;width:40px;height:40px;text-align:center;font-size:22px;border-radius:10px;background:#f2f2f2}
+#ms{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+#ms button{all:unset;cursor:pointer;text-align:center;padding:13px 0;border-radius:10px;background:#f2f2f2;font-weight:600}
+#ms button.cur{background:var(--y)}
+#ms button.now{box-shadow:inset 0 0 0 2px var(--ink)}
+@media (prefers-color-scheme:dark){}
+</style>
+</head>
+<body>
+<header>
+  <button id="title"></button>
+  <button id="now">Сегодня</button>
+</header>
+<main id="list"></main>
+<div id="ov"><div id="sheet"><div id="yr"><button id="py">‹</button><span id="yl"></span><button id="ny">›</button></div><div id="ms"></div></div></div>
+<script>
+const tg=window.Telegram&&Telegram.WebApp;
+if(tg){tg.ready();tg.expand();try{tg.setHeaderColor('#ffffff');tg.setBackgroundColor('#ffffff')}catch(e){}}
+const MONTHS=['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+const WD=['воскресенье','понедельник','вторник','среда','четверг','пятница','суббота'];
+const pad=n=>String(n).padStart(2,'0');
+const ymd=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const today=new Date();
+let Y=today.getFullYear(),M=today.getMonth(),pickY=Y;
+const data={},pending={},timers={};
+
+/* ---------- хранилище: облако Telegram (синхронизируется между устройствами) ---------- */
+const cloud=!!(tg&&tg.initData&&tg.CloudStorage);
+const store=cloud?{
+  keys:()=>new Promise(r=>tg.CloudStorage.getKeys((e,v)=>r(e?null:(v||[])))),
+  get:ks=>new Promise(r=>ks.length?tg.CloudStorage.getItems(ks,(e,v)=>r(e?null:(v||{}))):r({})),
+  set:(k,v)=>new Promise(r=>tg.CloudStorage.setItem(k,v,e=>r(!e))),
+  del:k=>new Promise(r=>tg.CloudStorage.removeItem(k,e=>r(!e)))
+}:{ // запасной вариант: если открыто просто в браузере
+  keys:async()=>Object.keys(localStorage).filter(k=>k.startsWith('d_')),
+  get:async ks=>Object.fromEntries(ks.map(k=>[k,localStorage.getItem(k)])),
+  set:async(k,v)=>{localStorage.setItem(k,v);return true},
+  del:async k=>{localStorage.removeItem(k);return true}
+};
+
+/* ---------- проверка свежести: удаляем записи старше 2 месяцев ---------- */
+function cutoff(){
+  const y=today.getFullYear(),m=today.getMonth()-2,d=today.getDate();
+  const last=new Date(y,m+1,0).getDate();
+  return ymd(new Date(y,m,Math.min(d,last))); // 9 дек -> 9 окт; всё раньше удаляется
+}
+async function load(){
+  const ks=await store.keys(); if(!ks)return false;
+  const cs=cutoff(),dk=ks.filter(k=>k.startsWith('d_'));
+  await Promise.all(dk.filter(k=>k.slice(2)<cs).map(k=>store.del(k)));
+  const v=await store.get(dk.filter(k=>k.slice(2)>=cs)); if(!v)return false;
+  for(const k of Object.keys(data)) if(!pending[k]) delete data[k];
+  for(const k in v) if(!pending[k]&&v[k]) data[k]=v[k];
+  return true;
+}
+
+/* ---------- сохранение ---------- */
+function onInput(k,ta){
+  data[k]=ta.value;pending[k]=1;size(ta);
+  clearTimeout(timers[k]);timers[k]=setTimeout(()=>flush(k),600);
+}
+async function flush(k){
+  clearTimeout(timers[k]);
+  const v=(data[k]||'').trim()?data[k].slice(0,4000):'';
+  if(v)await store.set(k,v);else{delete data[k];await store.del(k)}
+  if((data[k]||'')===v||(!v&&!data[k]))delete pending[k];
+}
+const flushAll=()=>Object.keys(pending).forEach(flush);
+const size=ta=>{ta.style.height='auto';ta.style.height=Math.max(62,ta.scrollHeight)+'px'};
+
+/* ---------- отрисовка ---------- */
+function render(scroll){
+  document.getElementById('title').innerHTML=MONTHS[M]+(Y!==today.getFullYear()?`<small>${Y}</small>`:'')+'<i>▾</i>';
+  const list=document.getElementById('list');list.innerHTML='';
+  const n=new Date(Y,M+1,0).getDate();let todayRow=null;
+  for(let d=1;d<=n;d++){
+    const dt=new Date(Y,M,d),dow=dt.getDay(),k=`d_${Y}-${pad(M+1)}-${pad(d)}`;
+    const isToday=ymd(dt)===ymd(today);
+    const row=document.createElement('div');
+    row.className='day'+(dow===0||dow===6?' we':'')+(isToday?' today':'');
+    row.innerHTML=`<div class="d"><div class="n">${d}</div><div class="w">${WD[dow]}</div></div>`;
+    const ta=document.createElement('textarea');
+    ta.dataset.k=k;ta.value=data[k]||'';ta.placeholder='Добавить дела';ta.maxLength=4000;
+    ta.addEventListener('input',()=>onInput(k,ta));
+    row.appendChild(ta);list.appendChild(row);
+    if(isToday)todayRow=row;
+  }
+  list.querySelectorAll('textarea').forEach(size);
+  if(scroll)(todayRow||list.firstChild).scrollIntoView();
+}
+function refresh(){ // подтянуть изменения с другого устройства, не трогая то, что сейчас печатается
+  document.querySelectorAll('textarea').forEach(ta=>{
+    if(document.activeElement===ta||pending[ta.dataset.k])return;
+    const v=data[ta.dataset.k]||'';if(ta.value!==v){ta.value=v;size(ta)}
+  });
+}
+async function sync(){if(await load())refresh()}
+
+/* ---------- выбор месяца ---------- */
+const ov=document.getElementById('ov');
+function drawMonths(){
+  document.getElementById('yl').textContent=pickY;
+  const box=document.getElementById('ms');box.innerHTML='';
+  MONTHS.forEach((name,i)=>{
+    const b=document.createElement('button');b.textContent=name.slice(0,3);
+    if(pickY===Y&&i===M)b.className='cur';
+    else if(pickY===today.getFullYear()&&i===today.getMonth())b.className='now';
+    b.onclick=()=>{Y=pickY;M=i;ov.classList.remove('on');render(true);if(!(Y===today.getFullYear()&&M===today.getMonth()))window.scrollTo(0,0)};
+    box.appendChild(b);
+  });
+}
+document.getElementById('title').onclick=()=>{pickY=Y;drawMonths();ov.classList.add('on')};
+document.getElementById('py').onclick=()=>{pickY--;drawMonths()};
+document.getElementById('ny').onclick=()=>{pickY++;drawMonths()};
+ov.onclick=e=>{if(e.target===ov)ov.classList.remove('on')};
+document.getElementById('now').onclick=()=>{Y=today.getFullYear();M=today.getMonth();render(true)};
+
+/* ---------- запуск ---------- */
+document.addEventListener('visibilitychange',()=>document.hidden?flushAll():sync());
+addEventListener('pagehide',flushAll);
+setInterval(()=>{if(!document.hidden)sync()},30000);
+(async()=>{await load();render(true)})();
+</script>
+</body>
+</html>
